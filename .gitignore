@@ -1,0 +1,12 @@
+# Guard runtime state (written by the hook / guard.ps1 at runtime, never committed)
+.guard-unlock
+.guard-unlock.lock
+.guard-pending
+.guard-prompt-open
+.guard-pass.hash
+guard-config.json
+
+# Build artifacts (keep the compiled .exe but ignore intermediate compiler output)
+*.pdb
+*.obj
+*.ilk
