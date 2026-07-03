@@ -12,7 +12,8 @@ $hashFile = Join-Path $guard '.guard-pass.hash'
 $unlock   = Join-Path $guard '.guard-unlock'
 $pending  = Join-Path $guard '.guard-pending'
 $marker   = Join-Path $guard '.guard-prompt-open'
-$ITER     = 210000
+$ITER     = 600000   # OWASP 2023 floor for PBKDF2-HMAC-SHA256. Old hashes keep their stored .iter and
+                     # still validate (Test-* reads .iter from the file); the next 'set' re-hashes at 600k.
 
 function Read-Pass([string]$p) {
     $s = Read-Host -AsSecureString $p
@@ -22,6 +23,15 @@ function Read-Pass([string]$p) {
 function Derive([string]$pass, [byte[]]$salt) {
     $k = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($pass, $salt, $ITER, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
     try { ,$k.GetBytes(32) } finally { $k.Dispose() }
+}
+# Single password-verification path for every mode (console and GUI).
+function Test-Pass([string]$try, $cfg) {
+    [Convert]::ToBase64String((Derive $try ([Convert]::FromBase64String([string]$cfg.salt)))) -eq [string]$cfg.hash
+}
+# Single token-writing path for every mode. Clamps to >=1 minute.
+function Write-Token([string]$rh) {
+    @{ expires=[datetimeoffset]::Now.AddMinutes([Math]::Max(1,$Minutes)).ToString('o'); requestHash=$rh } |
+        ConvertTo-Json -Compress | Out-File -FilePath $unlock -Encoding ascii -NoNewline
 }
 # Integrity proof for the hash file. $true only if it exists, parses, salt=16B, hash=32B, iter>0,
 # and (when -Password given) PBKDF2(Password, stored salt, stored iter) round-trips to the stored hash.
@@ -94,21 +104,20 @@ switch ($Mode) {
         } catch {}
       }
       if (-not $rh) { Write-Host 'No hay accion pendiente que autorizar (token sin ligar).' -ForegroundColor Red; return }
-      $cfg  = Get-Content $hashFile -Raw | ConvertFrom-Json
-      $salt = [Convert]::FromBase64String($cfg.salt)
+      $cfg = Get-Content $hashFile -Raw | ConvertFrom-Json
       # Up to 5 attempts instead of aborting on the first wrong password. Enter vacio = cancelar.
       $ok = $false
       for ($i = 1; $i -le 5; $i++) {
+        # Progressive backoff (0/0.25/0.5/1/2s) slows scripted brute force against a weak password.
+        if ($i -gt 1) { Start-Sleep -Milliseconds ([Math]::Min(2000, 250 * [Math]::Pow(2, $i - 2))) }
         $try = Read-Pass "Contrasena del guard (intento $i/5, Enter vacio = cancelar)"
         if ([string]::IsNullOrEmpty($try)) { Write-Host 'Cancelado.' -ForegroundColor Yellow; break }
-        if ([Convert]::ToBase64String((Derive $try $salt)) -eq $cfg.hash) { $ok = $true; break }
+        if (Test-Pass $try $cfg) { $ok = $true; break }
         Write-Host 'Contrasena incorrecta. Reintenta.' -ForegroundColor Red
       }
       if (-not $ok) { Write-Host 'No autorizado (no se genero token).' -ForegroundColor Yellow; return }
-      if ($Minutes -lt 1) { $Minutes = 1 }
-      @{ expires=[datetimeoffset]::Now.AddMinutes($Minutes).ToString('o'); requestHash=$rh } |
-        ConvertTo-Json -Compress | Out-File -FilePath $unlock -Encoding ascii -NoNewline
-      Write-Host "AUTORIZADO: un solo uso, $Minutes min, ligado a esta accion." -ForegroundColor Green
+      Write-Token $rh
+      Write-Host "AUTORIZADO: un solo uso, $([Math]::Max(1,$Minutes)) min, ligado a esta accion." -ForegroundColor Green
     } catch {
       Write-Host "Error en unlock: $($_.Exception.Message)" -ForegroundColor Red
     } finally {
@@ -126,7 +135,6 @@ switch ($Mode) {
       if (-not (Test-Path $hashFile)) { [System.Windows.Forms.MessageBox]::Show('No hay contrasena configurada. Ejecuta guard.ps1 set.','claude-guard-zone') | Out-Null; return }
       if (-not $rh) { [System.Windows.Forms.MessageBox]::Show('No hay accion pendiente que autorizar.','claude-guard-zone') | Out-Null; return }
       $cfg = Get-Content $hashFile -Raw | ConvertFrom-Json
-      $salt = [Convert]::FromBase64String($cfg.salt)
 
       $form = New-Object System.Windows.Forms.Form
       $form.Text = 'claude-guard-zone'; $form.ClientSize = New-Object System.Drawing.Size(448,196)
@@ -154,15 +162,12 @@ switch ($Mode) {
       $script:gAuth = $false; $script:gTries = 0
       $ok.Add_Click({
         $script:gTries++
-        if ([Convert]::ToBase64String((Derive $tb.Text $salt)) -eq $cfg.hash) { $script:gAuth = $true; $form.Close() }
+        if (Test-Pass $tb.Text $cfg) { $script:gAuth = $true; $form.Close() }
         else { $status.Text = "Contrasena incorrecta (intento $($script:gTries)/5)."; $tb.Clear(); $tb.Focus(); if ($script:gTries -ge 5) { $form.Close() } }
       })
       $form.Add_Shown({ $form.Activate(); $tb.Focus() })
       [void]$form.ShowDialog()
-      if ($script:gAuth) {
-        if ($Minutes -lt 1) { $Minutes = 1 }
-        @{ expires=[datetimeoffset]::Now.AddMinutes($Minutes).ToString('o'); requestHash=$rh } | ConvertTo-Json -Compress | Out-File -FilePath $unlock -Encoding ascii -NoNewline
-      }
+      if ($script:gAuth) { Write-Token $rh }
     } catch {
       try { [System.Windows.Forms.MessageBox]::Show("Error: $($_.Exception.Message)",'claude-guard-zone') | Out-Null } catch {}
     } finally {

@@ -55,6 +55,19 @@ function Test-HashIntegrityFile([string]$path) {
         return ($salt.Length -eq 16 -and $hash.Length -eq 32 -and $iter -gt 0)
     } catch { return $false }
 }
+# Does an event already contain a hook whose -File target IS $targetFile? (module scope: used by the
+# merge stage AND the final verification, so both agree on what "the guard hook is present" means.)
+function Test-HookPresent($eventArray, [string]$targetFile) {
+    foreach ($entry in @($eventArray)) {
+        foreach ($h in @($entry.hooks)) {
+            $a = @($h.args)
+            for ($i = 0; $i -lt $a.Count - 1; $i++) {
+                if ($a[$i] -eq '-File' -and ([string]$a[$i + 1]) -ieq $targetFile) { return $true }
+            }
+        }
+    }
+    return $false
+}
 
 # --- 0. Sanity: required source files present ----------------------------------------------
 if (-not (Test-Path -LiteralPath $srcGuard))    { throw "No se encuentra el script de origen: $srcGuard" }
@@ -140,19 +153,6 @@ if ($settings.Contains('hooks') -and $null -ne $settings['hooks']) {
     foreach ($prop in $settings['hooks'].PSObject.Properties) { $hooksObj[$prop.Name] = @($prop.Value) }
 }
 
-# Helper: does an event already contain a hook that runs the given -File target?
-function Test-HookPresent($eventArray, [string]$targetFile) {
-    foreach ($entry in @($eventArray)) {
-        foreach ($h in @($entry.hooks)) {
-            $a = @($h.args)
-            for ($i = 0; $i -lt $a.Count - 1; $i++) {
-                if ($a[$i] -eq '-File' -and ([string]$a[$i + 1]) -ieq $targetFile) { return $true }
-            }
-        }
-    }
-    return $false
-}
-
 # SessionStart -> trust-check.ps1
 $ssArr = @()
 if ($hooksObj.Contains('SessionStart')) { $ssArr = @($hooksObj['SessionStart']) }
@@ -175,10 +175,24 @@ if (Test-HookPresent $ptArr $guardZoneFile) {
 
 $settings['hooks'] = $hooksObj
 
-# Write settings back (atomic-ish: temp file then move).
-$json    = $settings | ConvertTo-Json -Depth 10
-$tmp     = "$settingsPath.tmp"
+# Write settings back (atomic: temp file, VALIDATE round-trip, then move). Never replace a working
+# settings.json with one that fails to parse or lost the guard hooks -- that silently disables the
+# guard (no hook = no gate = fail-open). Fail-closed: on any doubt keep the old file and abort.
+$json = $settings | ConvertTo-Json -Depth 10
+$tmp  = "$settingsPath.tmp"
 $json | Out-File -LiteralPath $tmp -Encoding utf8
+try {
+    $check = Get-Content -LiteralPath $tmp -Raw | ConvertFrom-Json
+    # Structural check (reuses Test-HookPresent): an entry whose -File arg IS the guard target, not just
+    # the string appearing anywhere in the JSON. Catches a lost/mangled hook without regex false positives.
+    if (-not (Test-HookPresent $check.hooks.PreToolUse $guardZoneFile) -or `
+        -not (Test-HookPresent $check.hooks.SessionStart $trustCheckFile)) {
+        throw 'los hooks del guard no quedaron en el settings.json fusionado'
+    }
+} catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    throw "settings.json generado invalido; NO se aplico, se conserva el actual: $($_.Exception.Message)"
+}
 Move-Item -LiteralPath $tmp -Destination $settingsPath -Force
 Write-Ok "settings.json actualizado ($settingsPath)"
 }
@@ -263,9 +277,8 @@ $settingsOk = $false
 try {
     if (Test-Path -LiteralPath $settingsPath) {
         $sj = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
-        $blob = ($sj | ConvertTo-Json -Depth 20)
-        $settingsOk = [bool]($sj.hooks.PreToolUse) -and [bool]($sj.hooks.SessionStart) -and `
-                      ($blob -match 'guard-zone\.ps1') -and ($blob -match 'trust-check\.ps1')
+        $settingsOk = (Test-HookPresent $sj.hooks.PreToolUse  (Join-Path $hooksDir 'guard-zone.ps1')) -and `
+                      (Test-HookPresent $sj.hooks.SessionStart (Join-Path $hooksDir 'trust-check.ps1'))
     }
 } catch { $settingsOk = $false }
 [void](Write-Check 'settings.json valido con PreToolUse + SessionStart del guard' ([bool]$settingsOk))

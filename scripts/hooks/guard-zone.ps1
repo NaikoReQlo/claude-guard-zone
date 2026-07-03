@@ -6,6 +6,10 @@
 #  - Trusted origin: free except writing ~/.claude (token). Trusted shell is free (your own session).
 #  - Fail closed on internal error (trap) and on missing/invalid input.
 #  - Token auto-prompt: opens a separate terminal where the user types the password; no agent ever sees it.
+# Threat model: the adversary is an AGENT. Untrusted-origin = red team running from the quarantine CWD;
+#   trusted-origin = a benign-but-possibly-prompt-injected agent. The gate defends ~/.claude against agent
+#   writes without the password. OUT OF SCOPE: a human with interactive desktop control (can already keylog
+#   / read memory) and a trusted user who deliberately sabotages their own config.
 # Reparse handling: only inspected INSIDE ~/.claude (a junction planted in the zone = bypass attempt). Paths OUTSIDE
 #   ~/.claude are never reparse-checked, so cloud Files-On-Demand placeholders don't false-block project writes.
 # Companion: ~/.claude/guard.ps1 unlock <requestHash> writes .guard-unlock = {"expires","requestHash"} (compact JSON).
@@ -14,6 +18,8 @@
 #   ~/.claude protected-zone rules stay fully active and fail-closed regardless.
 # ponytail: only the tools in the settings matcher reach this hook; new mutating tools must be added to that matcher.
 # ponytail: request-bound single-use; token integrity rests on the write-gate (agents can't create .guard-unlock), not crypto.
+# ponytail: requestHash computed lazily in RequireTokenOrPrompt - most calls Allow without it, and hashing
+#   serializes the full tool_input (a large Write would be JSON-serialized + SHA-256'd on every gated call).
 $ErrorActionPreference = 'Stop'
 trap { @{ hookSpecificOutput = @{ hookEventName='PreToolUse'; permissionDecision='deny'; permissionDecisionReason='Guard error interno: fail-closed.' } } | ConvertTo-Json -Compress -Depth 6; exit 0 }
 
@@ -39,6 +45,11 @@ function IsUnderPath([string]$path, [string]$root) {
 function GetFullPathFromTool([string]$path, [string]$base) {
     if ([string]::IsNullOrWhiteSpace($path)) { throw 'missing path' }
     $c = $path
+    # \\?\ and \\.\ extended-length/device prefixes survive GetFullPath un-normalized, so IsUnderPath
+    # would fail to recognize a ~/.claude write disguised with them (e.g. \\?\C:\Users\...\.claude\x)
+    # and wave it through as "outside the zone". Reject outright: fail-closed. (Plain UNC \\server\share
+    # is NOT matched here and keeps working.)
+    if ($c -match '^[\\/]{2}[\?\.][\\/]') { throw 'extended-length/device path prefix no permitido' }
     if (-not [System.IO.Path]::IsPathRooted($c)) { $c = Join-Path $base $c }
     return [System.IO.Path]::GetFullPath($c)
 }
@@ -60,6 +71,8 @@ function GetSha256([string]$text) {
     try { return (-join (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))) | ForEach-Object { $_.ToString('x2') })) }
     finally { $sha.Dispose() }
 }
+# Serialize every token read/consume across processes: FileShare.None on $lockFile means a second hook
+# process blocks here until the first releases, so check-then-delete of .guard-unlock cannot interleave.
 function Invoke-TokenLocked([scriptblock]$body) {
     $lock = $null
     try { $lock = [System.IO.File]::Open($lockFile, 'OpenOrCreate', 'ReadWrite', 'None'); return [bool](& $body) }
@@ -69,12 +82,15 @@ function Invoke-TokenLocked([scriptblock]$body) {
 function TryConsumeUnlock([string]$expectedHash) {
     Invoke-TokenLocked {
         if (-not (Test-Path -LiteralPath $unlockFile)) { return $false }
-        $valid = $false
+        $valid = $false; $consume = $false
         try {
             $t = (Get-Content -LiteralPath $unlockFile -Raw).Trim() | ConvertFrom-Json
-            $valid = ([datetimeoffset]::Parse([string]$t.expires) -gt [datetimeoffset]::Now) -and ([string]$t.requestHash -eq $expectedHash)
-        } catch { $valid = $false }
-        try { [System.IO.File]::Delete($unlockFile) } catch { return $false }   # single-use: always spent
+            $consume = ([string]$t.requestHash -eq $expectedHash)   # only spend a token bound to THIS request
+            $valid   = $consume -and ([datetimeoffset]::Parse([string]$t.expires) -gt [datetimeoffset]::Now)
+        } catch { $consume = $true }   # corrupt token: inert, remove it so it can't wedge the gate
+        # Spend ONLY our own (or corrupt) token. A mismatched hash must NOT delete another request's
+        # valid token, or a concurrent gated op would DoS the one the user just unlocked.
+        if ($consume) { try { [System.IO.File]::Delete($unlockFile) } catch { return $false } }
         return $valid
     }
 }
@@ -92,7 +108,7 @@ function OpenUnlockTerminal([string]$reason) {
     Start-Process -FilePath 'powershell' -WindowStyle Hidden -ErrorAction SilentlyContinue `
         -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-STA','-WindowStyle','Hidden','-File',(Join-Path $guard 'guard.ps1'),'unlock-gui',$script:requestHash)
 }
-function Peek-Unlock([string]$expectedHash) {   # non-destructive: $true if a valid token for THIS request exists
+function Test-UnlockToken([string]$expectedHash) {   # non-destructive: $true if a valid token for THIS request exists
     Invoke-TokenLocked {
         if (-not (Test-Path -LiteralPath $unlockFile)) { return $false }
         try {
@@ -102,6 +118,8 @@ function Peek-Unlock([string]$expectedHash) {   # non-destructive: $true if a va
     }
 }
 function RequireTokenOrPrompt([string]$reason) {
+    # Hash binds the token to this exact request: tool + cwd + full input, hashed only now that we know a token is needed.
+    $script:requestHash = GetSha256 ((@{ toolName=$script:tool; cwd=$script:cwdFull; toolInput=$script:in.tool_input } | ConvertTo-Json -Compress -Depth 32))
     if (TryConsumeUnlock $script:requestHash) { Allow }
     OpenUnlockTerminal $reason
     # Block-wait for the user to type the password in the terminal, so the FIRST attempt succeeds with no
@@ -111,7 +129,7 @@ function RequireTokenOrPrompt([string]$reason) {
     $deadline = [datetimeoffset]::Now.AddSeconds($waitSecs)
     while ([datetimeoffset]::Now -lt $deadline) {
         Start-Sleep -Milliseconds 500
-        if (Peek-Unlock $script:requestHash) { if (TryConsumeUnlock $script:requestHash) { Allow } }
+        if (Test-UnlockToken $script:requestHash) { if (TryConsumeUnlock $script:requestHash) { Allow } }
     }
     Emit "$reason No se ingreso la contrasena a tiempo ($waitSecs s). Reintenta cuando estes listo."
 }
@@ -125,8 +143,6 @@ if (-not $tool) { Emit 'tool_name ausente: fail-closed.' }
 $cwd = $in.cwd; if (-not $cwd) { $cwd = $env:CLAUDE_PROJECT_DIR }; if (-not $cwd) { $cwd = (Get-Location).Path }
 try { $cwdFull = [System.IO.Path]::GetFullPath([string]$cwd) } catch { Emit 'cwd invalido: fail-closed.' }
 
-$requestHash = GetSha256 ((@{ toolName=$tool; cwd=$cwdFull; toolInput=$in.tool_input } | ConvertTo-Json -Compress -Depth 32))
-
 # Load the untrusted-origin (quarantine) path from runtime config. Missing/invalid/empty => no untrusted origin.
 $quarantine = $null
 $cfgPath = Join-Path $env:USERPROFILE '.claude\guard-config.json'
@@ -135,8 +151,12 @@ if (Test-Path -LiteralPath $cfgPath) {
         $cfgRaw = (Get-Content -LiteralPath $cfgPath -Raw)
         if ($cfgRaw -and $cfgRaw.Trim()) {
             $cfg = $cfgRaw | ConvertFrom-Json
-            if ($cfg.quarantine -and ([string]$cfg.quarantine).Trim()) {
-                $quarantine = [System.IO.Path]::GetFullPath([string]$cfg.quarantine).TrimEnd($sep)
+            # quarantine MUST be a single string. An array/object would stringify to a space-joined
+            # garbage path that IsUnderPath never matches -> untrusted origin silently fails open.
+            # Reject anything that isn't a real string: fail-closed (no quarantine => nothing untrusted,
+            # but the ~/.claude protected-zone rules below stay fully active regardless).
+            if ($cfg.quarantine -is [string] -and $cfg.quarantine.Trim()) {
+                $quarantine = [System.IO.Path]::GetFullPath($cfg.quarantine.Trim()).TrimEnd($sep)
             }
         }
     } catch { $quarantine = $null }
@@ -155,7 +175,9 @@ if ($fileWriteTools -contains $tool) {
     if ($globalTarget) {
         if (ReparseInZone $full) { Emit 'Reparse point dentro de ~/.claude: bloqueado (posible bypass del directorio protegido).' }
         if ($untrusted) { Emit 'Zona NO confiable NO puede escribir en ~/.claude, ni con contrasena. Bloqueado sin desbloqueo posible.' }
-        if ([System.IO.Path]::GetFileName($full) -ieq '.trust-last-confirmed') { Allow }   # 24h stamp carve-out
+        # 24h stamp carve-out: EXACT path only, not just basename. A basename match would let an
+        # agent write a file named .trust-last-confirmed in any ~/.claude subdir without a token.
+        if ($full -ieq (Join-Path $guard '.trust-last-confirmed')) { Allow }
         RequireTokenOrPrompt '~/.claude es zona protegida (solo lectura para agentes): escribir requiere contrasena.'
     }
     if ($untrusted) { RequireTokenOrPrompt 'Zona NO confiable: requiere contrasena para escribir archivos.' }

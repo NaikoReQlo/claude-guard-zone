@@ -121,6 +121,38 @@ breaking project writes on cloud-synced folders.
 
 ---
 
+## Hardening (2026-07 audit)
+
+A multi-agent adversarial review of the gate produced the following fixes. Each
+has a regression test in `scripts/test/guard.tests.ps1` (self-contained; run it
+with `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test\guard.tests.ps1`).
+
+- **Malformed `quarantine` no longer fails open.** `guard-config.json` whose
+  `quarantine` is an array/object (not a string) previously stringified to a
+  garbage path that matched nothing, silently disabling untrusted-origin
+  detection. It is now rejected as not-a-string → fail-closed (no untrusted
+  origin, and the `~/.claude` protection is unaffected regardless).
+- **Extended-length / device path prefixes are rejected.** A `\\?\C:\...` or
+  `\\.\...` path could survive `GetFullPath` un-normalized and slip a
+  `~/.claude` write past the zone check. Such prefixes are now refused
+  (fail-closed); plain UNC (`\\server\share`) still works.
+- **The stamp carve-out is exact-path, not basename.** Only the exact
+  `~/.claude/.trust-last-confirmed` is writable without a token; a same-named
+  file in any subdirectory now requires one.
+- **The 24h trust nag cannot be muted forever.** A tampered future-dated stamp
+  is treated as stale, so `trust-check.ps1` keeps prompting.
+- **Single-use token cannot be griefed.** A request whose `requestHash` does not
+  match no longer deletes another request's valid token.
+- **Installer fails closed.** `install.ps1` validates the merged `settings.json`
+  round-trips and structurally contains both guard hooks before the atomic move;
+  a bad merge aborts and leaves the working config untouched (never a silent
+  fail-open where the guard just doesn't load).
+- **Password hashing raised to PBKDF2-HMAC-SHA256 × 600,000** (OWASP 2023);
+  existing hashes keep their stored iteration count and are re-hashed on the next
+  `set`. Console unlock adds progressive backoff.
+
+---
+
 ## Reporting
 
 If you find a way to write `~/.claude` from an untrusted origin, replay a
